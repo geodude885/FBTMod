@@ -6,83 +6,133 @@ namespace FBTMod.Services;
 
 internal sealed class BodyTrackingService(OpenVrService openVr, CalibrationService calibration)
 {
-    private const int LegSolveIterations = 3;
-    private const float HipPositionWeight = 1f;
-    private const float HipRotationWeight = 1f;
-    private const float ChestRotationWeight = 1f;
+    private const float DebugSphereSize = 0.06f;
+
+    private const float SyntheticKneeForward = 0.5f;
+    private const float SyntheticKneeUp = 0.4f;
+
+    private const float ChestGoalDistance = 0.5f;
 
     private readonly OpenVrService _openVr = openVr;
     private readonly CalibrationService _calibration = calibration;
-    private readonly GameObject[] _debugSpheres = new GameObject[64];
+    private readonly GameObject?[] _debugSpheres = new GameObject?[16];
+    private int _debugSpheresShown;
+
+    public bool ShowDebug { get; set; }
 
     public void CreateDebugSpheres()
     {
         for (var i = 0; i < _debugSpheres.Length; i++)
         {
+            if (_debugSpheres[i] != null)
+                continue;
+
             var trackerSphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            trackerSphere.name = "FBT_DebugTarget";
             trackerSphere.GetComponent<Renderer>().material = new Material(Shader.Find("Universal Render Pipeline/Lit"));
             Object.Destroy(trackerSphere.GetComponent<Collider>());
-            trackerSphere.transform.localScale = Vector3.one * 0.2f;
+            trackerSphere.transform.localScale = Vector3.one * DebugSphereSize;
+            trackerSphere.SetActive(false);
             _debugSpheres[i] = trackerSphere;
         }
+
+        _debugSpheresShown = 0;
     }
 
     public void UpdateRuntimeTrackers()
     {
-        var root = FbtMod.LocalPlayer.Controller.PlayerVR.transform;
+        var sphere = 0;
 
-        for (var i = 0; i < _calibration.TrackerOffsets.Count; i++)
+        foreach (var (role, trackerCalibration) in _calibration.TrackerOffsets)
         {
-            var (role, trackerCalibration) = _calibration.TrackerOffsets.ElementAt(i);
-
             if (!_calibration.RuntimeTrackerTransforms.TryGetValue(role, out var transform))
                 continue;
 
-            if (!_openVr.Trackers.TryGetValue(trackerCalibration.DeviceIndex, out var state))
+            if (!_openVr.Trackers.TryGetValue(trackerCalibration.DeviceIndex, out var state) || !state.IsValid)
                 continue;
 
-            var localTrackerPos = root.InverseTransformPoint(state.Position);
-            var correctedLocalPos = localTrackerPos + trackerCalibration.Offset.Position;
+            transform.Position = state.Position + (state.Rotation * trackerCalibration.Offset.Position);
+            transform.Rotation = state.Rotation * trackerCalibration.Offset.Rotation;
 
-            transform.Position = root.TransformPoint(correctedLocalPos);
-
-            var localTrackerRot = RotationHelpers.ToLocalRotation(root, state.Rotation);
-            var correctedLocalRot = localTrackerRot * trackerCalibration.Offset.Rotation;
-
-            transform.Rotation = RotationHelpers.ToWorldRotation(root, correctedLocalRot);
-
-            _debugSpheres[i].transform.position = transform.Position;
-            _debugSpheres[i].transform.rotation = transform.Rotation;
+            ShowDebugSphere(sphere++, transform);
         }
+
+        foreach (var knee in _calibration.SyntheticKnees)
+        {
+            if (!_calibration.RuntimeTrackerTransforms.TryGetValue(knee.Foot, out var foot) ||
+                !_calibration.RuntimeTrackerTransforms.TryGetValue(knee.Knee, out var hint))
+                continue;
+
+            hint.Position = foot.Position + (foot.Rotation * knee.FootForwardLocal * SyntheticKneeForward) + (Vector3.up * SyntheticKneeUp);
+            hint.Rotation = foot.Rotation * knee.KneeFromFoot;
+
+            ShowDebugSphere(sphere++, hint);
+        }
+
+        HideDebugSpheresFrom(sphere);
+        UpdateVrikTargets();
     }
 
-    public void ApplyHipAndChestTracking()
+    private void UpdateVrikTargets()
     {
-        if (!_calibration.IsCalibrated || _calibration.IsCalibrating)
+        var runtime = _calibration.RuntimeTrackerTransforms;
+
+        if (_calibration.PelvisTarget != null && runtime.TryGetValue(TrackerRole.Hips, out var hips))
+        {
+            _calibration.PelvisTarget.SetPositionAndRotation(hips.Position, hips.Rotation);
+            FollowHips(hips);
+        }
+
+        if (_calibration.ChestGoal != null && runtime.TryGetValue(TrackerRole.Chest, out var chest))
+            _calibration.ChestGoal.position = chest.Position + (chest.Rotation * _calibration.ChestForwardLocal * ChestGoalDistance);
+    }
+
+    private void FollowHips(TrackerPose hips)
+    {
+        var root = _calibration.VrikRoot;
+        if (root == null)
             return;
 
-        var animator = FbtMod.LocalPlayer.Controller.PlayerAnimator.animator;
+        var forward = hips.Rotation * _calibration.HipsForwardLocal;
+        forward.y = 0f;
+        if (forward.sqrMagnitude < 0.01f)
+            return; // lying down: keep the last heading
 
-        if (_calibration.RuntimeTrackerTransforms.TryGetValue(TrackerRole.Hips, out var transform))
-        {
-            var hipsBone = animator.GetBoneTransform(HumanBodyBones.Hips);
-            hipsBone.position = Vector3.Lerp(hipsBone.position, transform.Position, HipPositionWeight);
-            hipsBone.rotation = Quaternion.Slerp(hipsBone.rotation, transform.Rotation, HipRotationWeight);
-        }
-
-        if (_calibration.RuntimeTrackerTransforms.TryGetValue(TrackerRole.Chest, out transform))
-        {
-            var chestBone = animator.GetBoneTransform(HumanBodyBones.Chest);
-            chestBone.rotation = Quaternion.Slerp(chestBone.rotation, transform.Rotation, ChestRotationWeight);
-        }
+        root.SetPositionAndRotation(
+            new Vector3(hips.Position.x, root.position.y, hips.Position.z),
+            Quaternion.LookRotation(forward, Vector3.up));
     }
 
     public void SolveLegs()
     {
-        for (var i = 0; i < LegSolveIterations; i++)
+        _calibration.LeftLegSolver?.Solve();
+        _calibration.RightLegSolver?.Solve();
+    }
+
+    private void ShowDebugSphere(int index, TrackerPose pose)
+    {
+        if (!ShowDebug || index >= _debugSpheres.Length || _debugSpheres[index] is not { } sphere || sphere == null)
+            return;
+
+        if (index >= _debugSpheresShown)
         {
-            _calibration.LeftLegSolver?.Solve();
-            _calibration.RightLegSolver?.Solve();
+            sphere.SetActive(true);
+            _debugSpheresShown = index + 1;
         }
+
+        sphere.transform.SetPositionAndRotation(pose.Position, pose.Rotation);
+    }
+
+    private void HideDebugSpheresFrom(int index)
+    {
+        var from = ShowDebug ? index : 0;
+
+        for (var i = from; i < _debugSpheresShown; i++)
+        {
+            if (_debugSpheres[i] is { } sphere && sphere != null)
+                sphere.SetActive(false);
+        }
+
+        _debugSpheresShown = Math.Min(_debugSpheresShown, from);
     }
 }
